@@ -1,4 +1,5 @@
-﻿from fastapi import FastAPI
+﻿from app.api.v1.endpoints.auth import router as auth_router
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
@@ -15,6 +16,10 @@ app = FastAPI(
     debug=settings.APP_DEBUG,
 )
 
+app.include_router(
+    auth_router,
+    prefix="/api/v1",
+)
 
 app.add_middleware(
     CORSMiddleware,
