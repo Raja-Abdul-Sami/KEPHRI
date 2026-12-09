@@ -38,3 +38,6 @@ cache/
 coverage/
 
 storage/
+
+# Local blockchain deployment
+blockchain/deployment.local.json
