@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     BLOCKCHAIN_CHAIN_ID: int = 31337
     CONTRACT_ADDRESS: str = ""
 
+    BLOCKCHAIN_OWNER_ADDRESS: str = ""
+    BLOCKCHAIN_REGISTRAR_ADDRESS: str = ""
+    BLOCKCHAIN_REVOKER_ADDRESS: str = ""
+
     DOCUMENT_STORAGE_PATH: str = "storage/documents"
     MAX_UPLOAD_SIZE_MB: int = 20
 
