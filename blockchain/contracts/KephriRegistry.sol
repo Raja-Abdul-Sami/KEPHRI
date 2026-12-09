@@ -14,10 +14,23 @@ contract KephriRegistry {
     }
 
     mapping(bytes32 => Document) private documents;
-    mapping(address => bool) public authorizedIssuers;
 
-    event IssuerAuthorizationChanged(
-        address indexed issuer,
+    // Permissions are scoped to individual organizations.
+    mapping(bytes32 => mapping(address => bool))
+        public authorizedRegistrars;
+
+    mapping(bytes32 => mapping(address => bool))
+        public authorizedRevokers;
+
+    event OrganizationRegistrarAuthorizationChanged(
+        bytes32 indexed organizationId,
+        address indexed registrar,
+        bool authorized
+    );
+
+    event OrganizationRevokerAuthorizationChanged(
+        bytes32 indexed organizationId,
+        address indexed revoker,
         bool authorized
     );
 
@@ -37,39 +50,80 @@ contract KephriRegistry {
     );
 
     modifier onlyOwner() {
-        require(msg.sender == owner, "Only owner can perform this action");
+        require(
+            msg.sender == owner,
+            "Only owner can perform this action"
+        );
         _;
     }
 
-    modifier onlyAuthorizedIssuer() {
+    modifier onlyAuthorizedRegistrar(bytes32 organizationId) {
         require(
-            authorizedIssuers[msg.sender],
-            "Not an authorized issuer"
+            msg.sender == owner ||
+            authorizedRegistrars[organizationId][msg.sender],
+            "Not an authorized registrar"
+        );
+        _;
+    }
+
+    modifier onlyAuthorizedRevoker(bytes32 organizationId) {
+        require(
+            msg.sender == owner ||
+            authorizedRevokers[organizationId][msg.sender],
+            "Not an authorized revoker"
         );
         _;
     }
 
     constructor() {
         owner = msg.sender;
-        authorizedIssuers[msg.sender] = true;
     }
 
-    function setIssuerAuthorization(
-        address issuer,
+    function setRegistrarAuthorization(
+        bytes32 organizationId,
+        address registrar,
         bool authorized
     ) external onlyOwner {
-        require(issuer != address(0), "Invalid issuer address");
+        require(
+            organizationId != bytes32(0),
+            "Invalid organization ID"
+        );
+        require(registrar != address(0), "Invalid registrar address");
 
-        authorizedIssuers[issuer] = authorized;
+        authorizedRegistrars[organizationId][registrar] = authorized;
 
-        emit IssuerAuthorizationChanged(issuer, authorized);
+        emit OrganizationRegistrarAuthorizationChanged(
+            organizationId,
+            registrar,
+            authorized
+        );
+    }
+
+    function setRevokerAuthorization(
+        bytes32 organizationId,
+        address revoker,
+        bool authorized
+    ) external onlyOwner {
+        require(
+            organizationId != bytes32(0),
+            "Invalid organization ID"
+        );
+        require(revoker != address(0), "Invalid revoker address");
+
+        authorizedRevokers[organizationId][revoker] = authorized;
+
+        emit OrganizationRevokerAuthorizationChanged(
+            organizationId,
+            revoker,
+            authorized
+        );
     }
 
     function registerDocument(
         bytes32 documentId,
         bytes32 organizationId,
         bytes32 documentHash
-    ) external onlyAuthorizedIssuer {
+    ) external onlyAuthorizedRegistrar(organizationId) {
         require(documentId != bytes32(0), "Invalid document ID");
         require(organizationId != bytes32(0), "Invalid organization ID");
         require(documentHash != bytes32(0), "Invalid document hash");
@@ -121,14 +175,16 @@ contract KephriRegistry {
     function revokeDocument(
         bytes32 documentId,
         bytes32 organizationId
-    ) external onlyOwner {
+    ) external onlyAuthorizedRevoker(organizationId) {
         Document storage document = documents[documentId];
 
         require(document.registeredAt != 0, "Document not found");
+
         require(
             document.organizationId == organizationId,
             "Organization mismatch"
         );
+
         require(!document.revoked, "Document already revoked");
 
         document.revoked = true;
