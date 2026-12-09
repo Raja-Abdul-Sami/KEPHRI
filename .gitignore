@@ -36,3 +36,5 @@ desktop.ini
 artifacts/
 cache/
 coverage/
+
+storage/

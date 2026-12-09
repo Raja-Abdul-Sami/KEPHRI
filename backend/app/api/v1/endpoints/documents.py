@@ -1,0 +1,359 @@
+from uuid import UUID
+from fastapi import Request
+from sqlalchemy import select
+from app.models.verification_log import VerificationLog
+import hashlib
+import re
+import uuid
+from pathlib import Path
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    UploadFile,
+    status,
+)
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.config import BASE_DIR, settings
+from app.core.dependencies import get_current_user, require_roles
+from app.db.session import get_db
+from app.models.document import Document
+from app.models.user import User
+
+
+router = APIRouter(prefix="/documents", tags=["Documents"])
+
+CHUNK_SIZE = 1024 * 1024  # 1 MB
+
+
+@router.post("/register", status_code=status.HTTP_201_CREATED)
+async def register_document(
+    title: str = Form(...),
+    file: UploadFile = File(...),
+    current_user: User = Depends(
+        require_roles("system_admin", "org_admin", "issuer")
+    ),
+    db: Session = Depends(get_db),
+):
+    # 1. Ensure the authenticated user belongs to an organization.
+    if current_user.organization_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Your account is not assigned to an organization.",
+        )
+
+    # 2. Validate the document title.
+    title = title.strip()
+
+    if not title or len(title) > 255:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Title must contain between 1 and 255 characters.",
+        )
+
+    # 3. Validate the filename and extension.
+    original_filename = (file.filename or "").replace("\\", "/").split("/")[-1]
+    original_filename = re.sub(
+        r"[\x00-\x1f\x7f]",
+        "",
+        original_filename,
+    ).strip()
+
+    if not original_filename or not original_filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only PDF files are accepted.",
+        )
+
+    original_filename = original_filename[:255]
+
+    # 4. Resolve the document storage directory.
+    storage_dir = Path(settings.DOCUMENT_STORAGE_PATH)
+
+    if not storage_dir.is_absolute():
+        storage_dir = BASE_DIR / storage_dir
+
+    storage_dir.mkdir(parents=True, exist_ok=True)
+
+    # Random names prevent users from controlling storage paths.
+    storage_key = f"{uuid.uuid4().hex}.pdf"
+    temporary_path = storage_dir / f".{uuid.uuid4().hex}.part"
+    final_path = storage_dir / storage_key
+
+    max_size_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+    hasher = hashlib.sha256()
+    total_size = 0
+    pdf_header = bytearray()
+    committed = False
+
+    try:
+        # 5. Stream the upload, enforce the size limit and calculate SHA-256.
+        with temporary_path.open("wb") as destination:
+            while True:
+                chunk = await file.read(CHUNK_SIZE)
+
+                if not chunk:
+                    break
+
+                total_size += len(chunk)
+
+                if total_size > max_size_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=(
+                            f"File exceeds the maximum size of "
+                            f"{settings.MAX_UPLOAD_SIZE_MB} MB."
+                        ),
+                    )
+
+                if len(pdf_header) < 1024:
+                    remaining = 1024 - len(pdf_header)
+                    pdf_header.extend(chunk[:remaining])
+
+                hasher.update(chunk)
+                destination.write(chunk)
+
+        # 6. Reject empty files and files without a PDF signature.
+        if total_size == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The uploaded file is empty.",
+            )
+
+        if b"%PDF-" not in pdf_header:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The uploaded file does not have a valid PDF header.",
+            )
+
+        sha256_hash = hasher.hexdigest()
+
+        # 7. Move the temporary file to its permanent random storage key.
+        temporary_path.replace(final_path)
+
+        # 8. Prepare the database record.
+        document = Document(
+            organization_id=current_user.organization_id,
+            issuer_id=current_user.id,
+            title=title,
+            original_filename=original_filename,
+            mime_type="application/pdf",
+            file_size_bytes=total_size,
+            storage_key=storage_key,
+            sha256_hash=sha256_hash,
+            status="REGISTERED",
+        )
+
+        db.add(document)
+        db.commit()
+        committed = True
+
+        db.refresh(document)
+
+        return {
+            "message": "Document registered successfully.",
+            "document": {
+                "id": str(document.id),
+                "title": document.title,
+                "original_filename": document.original_filename,
+                "file_size_bytes": document.file_size_bytes,
+                "sha256_hash": document.sha256_hash,
+                "status": document.status,
+                "registered_at": document.registered_at.isoformat(),
+            },
+        }
+
+    except IntegrityError as exc:
+        db.rollback()
+
+        constraint_name = getattr(
+            getattr(exc.orig, "diag", None),
+            "constraint_name",
+            None,
+        )
+
+        if constraint_name == "uq_organization_document_hash":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "This document has already been registered "
+                    "in your organization."
+                ),
+            )
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database integrity error during document registration.",
+        )
+
+    finally:
+        # Remove temporary or permanent files if registration did not commit.
+        if not committed:
+            temporary_path.unlink(missing_ok=True)
+            final_path.unlink(missing_ok=True)
+
+        await file.close()
+
+
+@router.post("/{document_id}/verify")
+async def verify_document(
+    document_id: UUID,
+    request: Request,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    # 1. Require an organization assignment.
+    if current_user.organization_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Your account is not assigned to an organization.",
+        )
+
+    # 2. Validate the uploaded filename.
+    original_filename = (
+        (file.filename or "")
+        .replace("\\", "/")
+        .split("/")[-1]
+    )
+
+    if not original_filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only PDF files are accepted.",
+        )
+
+    # 3. Calculate SHA-256 while checking file size and PDF signature.
+    hasher = hashlib.sha256()
+    total_size = 0
+    pdf_header = bytearray()
+
+    max_size_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+    try:
+        while True:
+            chunk = await file.read(CHUNK_SIZE)
+
+            if not chunk:
+                break
+
+            total_size += len(chunk)
+
+            if total_size > max_size_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=(
+                        f"File exceeds the maximum size of "
+                        f"{settings.MAX_UPLOAD_SIZE_MB} MB."
+                    ),
+                )
+
+            if len(pdf_header) < 1024:
+                remaining = 1024 - len(pdf_header)
+                pdf_header.extend(chunk[:remaining])
+
+            hasher.update(chunk)
+
+        if total_size == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The uploaded file is empty.",
+            )
+
+        if b"%PDF-" not in pdf_header:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The uploaded file does not have a valid PDF header.",
+            )
+
+        submitted_hash = hasher.hexdigest()
+
+        # 4. Find the document within the current user's organization.
+        # This prevents users from verifying documents belonging
+        # to another organization.
+        document = db.scalar(
+            select(Document).where(
+                Document.id == document_id,
+                Document.organization_id == current_user.organization_id,
+            )
+        )
+
+        # 5. Determine the verification result.
+        if document is None:
+            verification_result = "NOT_FOUND"
+            api_result = "DOCUMENT_NOT_FOUND"
+            message = (
+                "No registered document with this ID was found "
+                "in your organization."
+            )
+
+        elif document.status == "REVOKED":
+            verification_result = "REVOKED"
+            api_result = "DOCUMENT_REVOKED"
+            message = "This document registration has been revoked."
+
+        elif submitted_hash == document.sha256_hash:
+            verification_result = "MATCH"
+            api_result = "VERIFIED"
+            message = "Document integrity verified successfully."
+
+        else:
+            verification_result = "MISMATCH"
+            api_result = "INTEGRITY_FAILED"
+            message = (
+                "The submitted document does not match "
+                "the registered fingerprint."
+            )
+
+        # 6. Record the verification attempt.
+        verification_log = VerificationLog(
+            document_id=document.id if document else None,
+            organization_id=current_user.organization_id,
+            verified_by=current_user.id,
+            submitted_hash=submitted_hash,
+            verification_result=verification_result,
+            verification_source="WEB",
+            client_ip=request.client.host if request.client else None,
+            details={
+                "submitted_filename": original_filename[:255],
+                "file_size_bytes": total_size,
+                "api_result": api_result,
+            },
+        )
+
+        db.add(verification_log)
+
+        try:
+            db.commit()
+            db.refresh(verification_log)
+        except Exception:
+            db.rollback()
+            raise
+
+        # 7. Return the result.
+        response = {
+            "message": message,
+            "verification": {
+                "result": api_result,
+                "verification_log_id": verification_log.id,
+                "submitted_hash": submitted_hash,
+                "document_id": str(document.id) if document else None,
+                "verified_at": verification_log.created_at.isoformat(),
+            },
+        }
+
+        if document is not None:
+            response["verification"]["registered_hash"] = (
+                document.sha256_hash
+            )
+
+        return response
+
+    finally:
+        await file.close()
