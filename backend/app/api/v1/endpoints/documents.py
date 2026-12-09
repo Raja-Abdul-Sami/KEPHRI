@@ -13,12 +13,18 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Query,
     UploadFile,
     status,
 )
+
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.schemas.document import (
+    DocumentListResponse,
+    DocumentResponse,
+)
 from app.core.config import BASE_DIR, settings
 from app.core.dependencies import get_current_user, require_roles
 from app.db.session import get_db
@@ -438,3 +444,108 @@ def revoke_document(
             "revocation_reason": document.revocation_reason,
         },
     }
+
+
+@router.get("/", response_model=DocumentListResponse)
+def list_documents(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    search: str | None = Query(default=None, min_length=1, max_length=255),
+    document_status: str | None = Query(
+        default=None,
+        pattern="^(REGISTERED|REVOKED)$",
+    ),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    # Ensure the authenticated user belongs to an organization.
+    if current_user.organization_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Your account is not assigned to an organization.",
+        )
+
+    # Every query is restricted to the user's organization.
+    filters = [
+        Document.organization_id == current_user.organization_id
+    ]
+
+    # Search by document title or original filename.
+    if search is not None:
+        search_term = search.strip()
+
+        if search_term:
+            search_pattern = f"%{search_term}%"
+
+            filters.append(
+                Document.title.ilike(search_pattern)
+                | Document.original_filename.ilike(search_pattern)
+            )
+
+    # Apply document status filtering.
+    if document_status is not None:
+        filters.append(Document.status == document_status)
+
+    # Calculate the total number of matching documents.
+    total = db.scalar(
+        select(func.count())
+        .select_from(Document)
+        .where(*filters)
+    ) or 0
+
+    # Calculate pagination offset.
+    offset = (page - 1) * page_size
+
+    # Retrieve the requested page of documents.
+    documents = db.scalars(
+        select(Document)
+        .where(*filters)
+        .order_by(Document.registered_at.desc())
+        .offset(offset)
+        .limit(page_size)
+    ).all()
+
+    # Calculate total pages.
+    total_pages = (
+        (total + page_size - 1) // page_size
+        if total > 0
+        else 0
+    )
+
+    return {
+        "items": documents,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }
+
+
+@router.get("/{document_id}", response_model=DocumentResponse)
+def get_document(
+    document_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    # Ensure the authenticated user belongs to an organization.
+    if current_user.organization_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Your account is not assigned to an organization.",
+        )
+
+    # Retrieve the document only if it belongs to the user's organization.
+    document = db.scalar(
+        select(Document).where(
+            Document.id == document_id,
+            Document.organization_id == current_user.organization_id,
+        )
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found in your organization.",
+        )
+
+    return document
