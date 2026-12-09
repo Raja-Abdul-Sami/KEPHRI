@@ -7,6 +7,12 @@ import re
 import uuid
 from pathlib import Path
 
+from app.models.blockchain_transaction import BlockchainTransaction
+from app.services.blockchain.client import (
+    KephriBlockchainClient,
+    BlockchainError,
+)
+
 from fastapi import (
     APIRouter,
     Depends,
@@ -38,6 +44,7 @@ router = APIRouter(prefix="/documents", tags=["Documents"])
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
+
 @router.post("/register", status_code=status.HTTP_201_CREATED)
 async def register_document(
     title: str = Form(...),
@@ -47,24 +54,23 @@ async def register_document(
     ),
     db: Session = Depends(get_db),
 ):
-    # 1. Ensure the authenticated user belongs to an organization.
     if current_user.organization_id is None:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=400,
             detail="Your account is not assigned to an organization.",
         )
 
-    # 2. Validate the document title.
     title = title.strip()
 
     if not title or len(title) > 255:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=400,
             detail="Title must contain between 1 and 255 characters.",
         )
 
-    # 3. Validate the filename and extension.
-    original_filename = (file.filename or "").replace("\\", "/").split("/")[-1]
+    original_filename = (
+        (file.filename or "").replace("\\", "/").split("/")[-1]
+    )
     original_filename = re.sub(
         r"[\x00-\x1f\x7f]",
         "",
@@ -73,13 +79,12 @@ async def register_document(
 
     if not original_filename or not original_filename.lower().endswith(".pdf"):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=400,
             detail="Only PDF files are accepted.",
         )
 
     original_filename = original_filename[:255]
 
-    # 4. Resolve the document storage directory.
     storage_dir = Path(settings.DOCUMENT_STORAGE_PATH)
 
     if not storage_dir.is_absolute():
@@ -87,7 +92,6 @@ async def register_document(
 
     storage_dir.mkdir(parents=True, exist_ok=True)
 
-    # Random names prevent users from controlling storage paths.
     storage_key = f"{uuid.uuid4().hex}.pdf"
     temporary_path = storage_dir / f".{uuid.uuid4().hex}.part"
     final_path = storage_dir / storage_key
@@ -100,7 +104,7 @@ async def register_document(
     committed = False
 
     try:
-        # 5. Stream the upload, enforce the size limit and calculate SHA-256.
+        # 1. Save the PDF and calculate its SHA-256 fingerprint.
         with temporary_path.open("wb") as destination:
             while True:
                 chunk = await file.read(CHUNK_SIZE)
@@ -112,7 +116,7 @@ async def register_document(
 
                 if total_size > max_size_bytes:
                     raise HTTPException(
-                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        status_code=413,
                         detail=(
                             f"File exceeds the maximum size of "
                             f"{settings.MAX_UPLOAD_SIZE_MB} MB."
@@ -120,31 +124,31 @@ async def register_document(
                     )
 
                 if len(pdf_header) < 1024:
-                    remaining = 1024 - len(pdf_header)
-                    pdf_header.extend(chunk[:remaining])
+                    pdf_header.extend(
+                        chunk[:1024 - len(pdf_header)]
+                    )
 
                 hasher.update(chunk)
                 destination.write(chunk)
 
-        # 6. Reject empty files and files without a PDF signature.
         if total_size == 0:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=400,
                 detail="The uploaded file is empty.",
             )
 
         if b"%PDF-" not in pdf_header:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=400,
                 detail="The uploaded file does not have a valid PDF header.",
             )
 
         sha256_hash = hasher.hexdigest()
 
-        # 7. Move the temporary file to its permanent random storage key.
+        # 2. Move the PDF to permanent storage.
         temporary_path.replace(final_path)
 
-        # 8. Prepare the database record.
+        # 3. Prepare the PostgreSQL document record.
         document = Document(
             organization_id=current_user.organization_id,
             issuer_id=current_user.id,
@@ -158,13 +162,78 @@ async def register_document(
         )
 
         db.add(document)
+        db.flush()
+
+        # 4. Create a pending blockchain transaction record.
+        blockchain_transaction = BlockchainTransaction(
+            document_id=document.id,
+            transaction_type="REGISTER",
+            chain_id=settings.BLOCKCHAIN_CHAIN_ID,
+            contract_address=settings.CONTRACT_ADDRESS,
+            transaction_status="PENDING",
+        )
+
+        db.add(blockchain_transaction)
+
+        # Persist the document and pending transaction together.
         db.commit()
         committed = True
-
         db.refresh(document)
+        db.refresh(blockchain_transaction)
+
+        # 5. Submit the fingerprint to the blockchain.
+        try:
+            blockchain = KephriBlockchainClient()
+
+            receipt = blockchain.register_document(
+                document_id=document.id,
+                organization_id=current_user.organization_id,
+                sha256_hash=sha256_hash,
+                registrar_address=settings.BLOCKCHAIN_REGISTRAR_ADDRESS,
+            )
+
+            if receipt.status != 1:
+                raise RuntimeError(
+                    "Blockchain registration transaction failed."
+                )
+
+        except Exception as exc:
+            # 6. Preserve the document and record blockchain failure.
+            blockchain_transaction.transaction_status = "FAILED"
+            blockchain_transaction.error_message = str(exc)[:4000]
+
+            db.commit()
+
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "message": (
+                        "Document was saved, but blockchain registration failed."
+                    ),
+                    "document_id": str(document.id),
+                    "blockchain_status": "FAILED",
+                },
+            )
+
+        # 7. Record successful blockchain confirmation.
+        transaction_hash = receipt.transactionHash.hex()
+
+        blockchain_transaction.transaction_hash = transaction_hash
+        blockchain_transaction.block_number = receipt.blockNumber
+        blockchain_transaction.transaction_status = "CONFIRMED"
+        blockchain_transaction.confirmed_at = func.now()
+
+        document.blockchain_chain_id = settings.BLOCKCHAIN_CHAIN_ID
+        document.blockchain_tx_hash = transaction_hash
+        document.blockchain_contract_address = settings.CONTRACT_ADDRESS
+        document.blockchain_block_number = receipt.blockNumber
+
+        db.commit()
+        db.refresh(document)
+        db.refresh(blockchain_transaction)
 
         return {
-            "message": "Document registered successfully.",
+            "message": "Document registered successfully on the blockchain.",
             "document": {
                 "id": str(document.id),
                 "title": document.title,
@@ -173,6 +242,15 @@ async def register_document(
                 "sha256_hash": document.sha256_hash,
                 "status": document.status,
                 "registered_at": document.registered_at.isoformat(),
+                "blockchain": {
+                    "chain_id": document.blockchain_chain_id,
+                    "transaction_hash": document.blockchain_tx_hash,
+                    "contract_address": document.blockchain_contract_address,
+                    "block_number": document.blockchain_block_number,
+                    "transaction_status": (
+                        blockchain_transaction.transaction_status
+                    ),
+                },
             },
         }
 
@@ -187,7 +265,7 @@ async def register_document(
 
         if constraint_name == "uq_organization_document_hash":
             raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
+                status_code=409,
                 detail=(
                     "This document has already been registered "
                     "in your organization."
@@ -195,17 +273,17 @@ async def register_document(
             )
 
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=500,
             detail="Database integrity error during document registration.",
         )
 
     finally:
-        # Remove temporary or permanent files if registration did not commit.
         if not committed:
             temporary_path.unlink(missing_ok=True)
             final_path.unlink(missing_ok=True)
 
         await file.close()
+
 
 
 @router.post("/{document_id}/verify")
