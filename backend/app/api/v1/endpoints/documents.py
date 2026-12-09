@@ -1,6 +1,6 @@
 from uuid import UUID
 from fastapi import Request
-from sqlalchemy import select
+from sqlalchemy import select, func
 from app.models.verification_log import VerificationLog
 import hashlib
 import re
@@ -357,3 +357,84 @@ async def verify_document(
 
     finally:
         await file.close()
+
+
+
+@router.post("/{document_id}/revoke")
+def revoke_document(
+    document_id: UUID,
+    reason: str = Form(...),
+    current_user: User = Depends(
+        require_roles("system_admin", "org_admin")
+    ),
+    db: Session = Depends(get_db),
+):
+    # Ensure the user belongs to an organization.
+    if current_user.organization_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Your account is not assigned to an organization.",
+        )
+
+    # Validate the revocation reason.
+    reason = reason.strip()
+
+    if not reason:
+        raise HTTPException(
+            status_code=400,
+            detail="A revocation reason is required.",
+        )
+
+    if len(reason) > 2000:
+        raise HTTPException(
+            status_code=400,
+            detail="The revocation reason cannot exceed 2000 characters.",
+        )
+
+    # Find the document within the user's organization.
+    # The row lock prevents simultaneous revocation requests.
+    document = db.scalar(
+        select(Document)
+        .where(
+            Document.id == document_id,
+            Document.organization_id == current_user.organization_id,
+        )
+        .with_for_update()
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found in your organization.",
+        )
+
+    # Prevent revoking an already revoked document.
+    if document.status == "REVOKED":
+        raise HTTPException(
+            status_code=409,
+            detail="Document has already been revoked.",
+        )
+
+    # Update the document's lifecycle status.
+    document.status = "REVOKED"
+    document.revoked_at = func.now()
+    document.revoked_by = current_user.id
+    document.revocation_reason = reason
+
+    try:
+        db.commit()
+        db.refresh(document)
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "message": "Document revoked successfully.",
+        "document": {
+            "id": str(document.id),
+            "status": document.status,
+            "revoked_at": document.revoked_at.isoformat(),
+            "revoked_by": str(document.revoked_by),
+            "revocation_reason": document.revocation_reason,
+        },
+    }
