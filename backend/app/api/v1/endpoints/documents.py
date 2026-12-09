@@ -21,6 +21,7 @@ from fastapi import (
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.schemas.verification import VerificationHistoryResponse
 from app.schemas.document import (
     DocumentListResponse,
     DocumentResponse,
@@ -549,3 +550,80 @@ def get_document(
         )
 
     return document
+
+
+
+@router.get(
+    "/{document_id}/history",
+    response_model=VerificationHistoryResponse,
+)
+def get_document_verification_history(
+    document_id: UUID,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    # Ensure the authenticated user belongs to an organization.
+    if current_user.organization_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Your account is not assigned to an organization.",
+        )
+
+    # Confirm that the document belongs to the current user's organization.
+    document_exists = db.scalar(
+        select(Document.id).where(
+            Document.id == document_id,
+            Document.organization_id == current_user.organization_id,
+        )
+    )
+
+    if document_exists is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found in your organization.",
+        )
+
+    # Restrict verification history to this document and organization.
+    filters = [
+        VerificationLog.document_id == document_id,
+        VerificationLog.organization_id == current_user.organization_id,
+    ]
+
+    # Count matching verification attempts.
+    total = db.scalar(
+        select(func.count())
+        .select_from(VerificationLog)
+        .where(*filters)
+    ) or 0
+
+    # Calculate pagination offset.
+    offset = (page - 1) * page_size
+
+    # Retrieve newest verification attempts first.
+    logs = db.scalars(
+        select(VerificationLog)
+        .where(*filters)
+        .order_by(
+            VerificationLog.created_at.desc(),
+            VerificationLog.id.desc(),
+        )
+        .offset(offset)
+        .limit(page_size)
+    ).all()
+
+    # Calculate total pages.
+    total_pages = (
+        (total + page_size - 1) // page_size
+        if total > 0
+        else 0
+    )
+
+    return {
+        "items": logs,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }
