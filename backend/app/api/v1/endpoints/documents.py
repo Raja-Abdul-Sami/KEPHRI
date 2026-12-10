@@ -503,6 +503,7 @@ async def verify_document(
 
 
 
+
 @router.post("/{document_id}/revoke")
 def revoke_document(
     document_id: UUID,
@@ -534,8 +535,7 @@ def revoke_document(
             detail="The revocation reason cannot exceed 2000 characters.",
         )
 
-    # Find the document within the user's organization.
-    # The row lock prevents simultaneous revocation requests.
+    # Find and lock the document within the user's organization.
     document = db.scalar(
         select(Document)
         .where(
@@ -551,14 +551,76 @@ def revoke_document(
             detail="Document not found in your organization.",
         )
 
-    # Prevent revoking an already revoked document.
     if document.status == "REVOKED":
         raise HTTPException(
             status_code=409,
             detail="Document has already been revoked.",
         )
 
-    # Update the document's lifecycle status.
+    # Create a blockchain transaction record.
+    blockchain_transaction = BlockchainTransaction(
+        document_id=document.id,
+        transaction_type="REVOKE",
+        chain_id=settings.BLOCKCHAIN_CHAIN_ID,
+        contract_address=settings.CONTRACT_ADDRESS,
+        transaction_status="PENDING",
+    )
+
+    db.add(blockchain_transaction)
+
+    try:
+        db.flush()
+
+        # Submit revocation to the smart contract.
+        client = KephriBlockchainClient()
+
+        receipt = client.revoke_document(
+            document_id=document.id,
+            organization_id=current_user.organization_id,
+            revoker_address=settings.BLOCKCHAIN_REVOKER_ADDRESS,
+        )
+
+        # Ensure the blockchain transaction actually succeeded.
+        if int(receipt["status"]) != 1:
+            raise RuntimeError(
+                "Blockchain transaction was not successful."
+            )
+
+    except Exception as exc:
+        # Preserve the failed blockchain transaction in PostgreSQL.
+        blockchain_transaction.transaction_status = "FAILED"
+        blockchain_transaction.error_message = (
+            f"{type(exc).__name__}: {str(exc)}"
+        )[:2000]
+
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise HTTPException(
+                status_code=500,
+                detail="Blockchain failed and transaction logging also failed.",
+            )
+
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "Blockchain revocation failed. "
+                "The document remains registered in PostgreSQL."
+            ),
+        )
+
+    # Blockchain succeeded. Record its receipt.
+    blockchain_transaction.transaction_hash = (
+        receipt["transactionHash"].hex()
+    )
+    blockchain_transaction.block_number = int(
+        receipt["blockNumber"]
+    )
+    blockchain_transaction.transaction_status = "CONFIRMED"
+    blockchain_transaction.confirmed_at = func.now()
+
+    # Update the PostgreSQL document lifecycle.
     document.status = "REVOKED"
     document.revoked_at = func.now()
     document.revoked_by = current_user.id
@@ -567,12 +629,22 @@ def revoke_document(
     try:
         db.commit()
         db.refresh(document)
+        db.refresh(blockchain_transaction)
+
     except Exception:
         db.rollback()
-        raise
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Blockchain revocation succeeded, but PostgreSQL "
+                "could not finalize the record. Reconciliation is required."
+            ),
+        )
 
     return {
-        "message": "Document revoked successfully.",
+        "message": (
+            "Document revoked successfully on PostgreSQL and blockchain."
+        ),
         "document": {
             "id": str(document.id),
             "status": document.status,
@@ -580,7 +652,15 @@ def revoke_document(
             "revoked_by": str(document.revoked_by),
             "revocation_reason": document.revocation_reason,
         },
+        "blockchain": {
+            "status": blockchain_transaction.transaction_status,
+            "transaction_hash": blockchain_transaction.transaction_hash,
+            "block_number": blockchain_transaction.block_number,
+            "chain_id": blockchain_transaction.chain_id,
+            "contract_address": blockchain_transaction.contract_address,
+        },
     }
+
 
 
 @router.get("/", response_model=DocumentListResponse)
