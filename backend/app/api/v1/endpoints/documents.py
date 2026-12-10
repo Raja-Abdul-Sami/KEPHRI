@@ -1,3 +1,4 @@
+from web3.exceptions import ContractLogicError
 from uuid import UUID
 from fastapi import Request
 from sqlalchemy import select, func
@@ -286,6 +287,7 @@ async def register_document(
 
 
 
+
 @router.post("/{document_id}/verify")
 async def verify_document(
     document_id: UUID,
@@ -294,31 +296,25 @@ async def verify_document(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    # 1. Require an organization assignment.
     if current_user.organization_id is None:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=400,
             detail="Your account is not assigned to an organization.",
         )
 
-    # 2. Validate the uploaded filename.
     original_filename = (
-        (file.filename or "")
-        .replace("\\", "/")
-        .split("/")[-1]
+        (file.filename or "").replace("\\", "/").split("/")[-1]
     )
 
     if not original_filename.lower().endswith(".pdf"):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=400,
             detail="Only PDF files are accepted.",
         )
 
-    # 3. Calculate SHA-256 while checking file size and PDF signature.
     hasher = hashlib.sha256()
     total_size = 0
     pdf_header = bytearray()
-
     max_size_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
     try:
@@ -332,7 +328,7 @@ async def verify_document(
 
             if total_size > max_size_bytes:
                 raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    status_code=413,
                     detail=(
                         f"File exceeds the maximum size of "
                         f"{settings.MAX_UPLOAD_SIZE_MB} MB."
@@ -340,28 +336,24 @@ async def verify_document(
                 )
 
             if len(pdf_header) < 1024:
-                remaining = 1024 - len(pdf_header)
-                pdf_header.extend(chunk[:remaining])
+                pdf_header.extend(chunk[:1024 - len(pdf_header)])
 
             hasher.update(chunk)
 
         if total_size == 0:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=400,
                 detail="The uploaded file is empty.",
             )
 
         if b"%PDF-" not in pdf_header:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=400,
                 detail="The uploaded file does not have a valid PDF header.",
             )
 
         submitted_hash = hasher.hexdigest()
 
-        # 4. Find the document within the current user's organization.
-        # This prevents users from verifying documents belonging
-        # to another organization.
         document = db.scalar(
             select(Document).where(
                 Document.id == document_id,
@@ -369,7 +361,10 @@ async def verify_document(
             )
         )
 
-        # 5. Determine the verification result.
+        blockchain_status = "NOT_CHECKED"
+        blockchain_error_type = None
+        blockchain_unavailable = False
+
         if document is None:
             verification_result = "NOT_FOUND"
             api_result = "DOCUMENT_NOT_FOUND"
@@ -383,12 +378,7 @@ async def verify_document(
             api_result = "DOCUMENT_REVOKED"
             message = "This document registration has been revoked."
 
-        elif submitted_hash == document.sha256_hash:
-            verification_result = "MATCH"
-            api_result = "VERIFIED"
-            message = "Document integrity verified successfully."
-
-        else:
+        elif submitted_hash != document.sha256_hash:
             verification_result = "MISMATCH"
             api_result = "INTEGRITY_FAILED"
             message = (
@@ -396,7 +386,62 @@ async def verify_document(
                 "the registered fingerprint."
             )
 
-        # 6. Record the verification attempt.
+        else:
+            try:
+                blockchain = KephriBlockchainClient()
+
+                blockchain_verified = blockchain.verify_document(
+                    document_id=document.id,
+                    organization_id=current_user.organization_id,
+                    sha256_hash=submitted_hash,
+                )
+
+                if blockchain_verified:
+                    verification_result = "MATCH"
+                    api_result = "VERIFIED"
+                    message = (
+                        "Document integrity verified successfully "
+                        "against PostgreSQL and the blockchain."
+                    )
+                    blockchain_status = "VERIFIED"
+
+                else:
+                    verification_result = "ERROR"
+                    api_result = "BLOCKCHAIN_VERIFICATION_FAILED"
+                    message = (
+                        "The database fingerprint matches, but "
+                        "blockchain verification failed."
+                    )
+                    blockchain_status = "FAILED"
+
+            except ContractLogicError as exc:
+                verification_result = "ERROR"
+
+                if "Document not found" in str(exc):
+                    api_result = "BLOCKCHAIN_PROOF_NOT_FOUND"
+                    message = (
+                        "The document exists in the database, "
+                        "but its blockchain proof was not found."
+                    )
+                    blockchain_status = "PROOF_NOT_FOUND"
+                else:
+                    api_result = "BLOCKCHAIN_VERIFICATION_FAILED"
+                    message = "The smart contract rejected verification."
+                    blockchain_status = "FAILED"
+
+                blockchain_error_type = type(exc).__name__
+
+            except Exception as exc:
+                verification_result = "ERROR"
+                api_result = "BLOCKCHAIN_VERIFICATION_UNAVAILABLE"
+                message = (
+                    "Blockchain verification is currently unavailable. "
+                    "The document could not be independently verified."
+                )
+                blockchain_status = "UNAVAILABLE"
+                blockchain_error_type = type(exc).__name__
+                blockchain_unavailable = True
+
         verification_log = VerificationLog(
             document_id=document.id if document else None,
             organization_id=current_user.organization_id,
@@ -409,6 +454,8 @@ async def verify_document(
                 "submitted_filename": original_filename[:255],
                 "file_size_bytes": total_size,
                 "api_result": api_result,
+                "blockchain_status": blockchain_status,
+                "blockchain_error_type": blockchain_error_type,
             },
         )
 
@@ -421,7 +468,16 @@ async def verify_document(
             db.rollback()
             raise
 
-        # 7. Return the result.
+        if blockchain_unavailable:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "message": message,
+                    "verification_result": api_result,
+                    "verification_log_id": verification_log.id,
+                },
+            )
+
         response = {
             "message": message,
             "verification": {
@@ -430,6 +486,7 @@ async def verify_document(
                 "submitted_hash": submitted_hash,
                 "document_id": str(document.id) if document else None,
                 "verified_at": verification_log.created_at.isoformat(),
+                "blockchain_status": blockchain_status,
             },
         }
 
@@ -442,6 +499,7 @@ async def verify_document(
 
     finally:
         await file.close()
+
 
 
 
