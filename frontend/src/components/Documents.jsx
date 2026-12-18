@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react'
 import {
   Search,
+  Plus,
   FileText,
   Eye,
   ChevronLeft,
@@ -12,7 +13,7 @@ import {
 } from 'lucide-react'
 import api from '../api/client'
 
-function Documents({ onViewDetails }) {
+function Documents({ onViewDetails, onRegister }) {
   const [documents, setDocuments] = useState([])
   const [search, setSearch] = useState('')
   const [status, setStatus] = useState('')
@@ -104,10 +105,20 @@ function Documents({ onViewDetails }) {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#10141d] px-4 py-3">
-          <Files size={18} className="text-red-400" />
-          <span className="text-sm text-slate-400">Total records:</span>
-          <span className="font-semibold text-white">{pagination.total}</span>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#10141d] px-4 py-3">
+            <Files size={18} className="text-red-400" />
+            <span className="text-sm text-slate-400">Total records:</span>
+            <span className="font-semibold text-white">{pagination.total}</span>
+          </div>
+
+          <button
+            onClick={onRegister}
+            className="flex items-center justify-center gap-2 rounded-lg bg-red-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-red-500"
+          >
+            <Plus size={17} />
+            Register Document
+          </button>
         </div>
       </div>
 

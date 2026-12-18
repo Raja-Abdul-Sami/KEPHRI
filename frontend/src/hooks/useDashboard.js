@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react'
 import api from '../api/client'
 
-function useDashboard(enabled = false) {
+function useDashboard(enabled = false, refreshKey = 0) {
   const [documents, setDocuments] = useState([])
   const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(false)
@@ -17,6 +17,8 @@ function useDashboard(enabled = false) {
       return
     }
 
+    let cancelled = false
+
     const fetchDocuments = async () => {
       try {
         setLoading(true)
@@ -29,22 +31,32 @@ function useDashboard(enabled = false) {
           },
         })
 
-        setDocuments(response.data.items || [])
-        setTotal(response.data.total || 0)
+        if (!cancelled) {
+          setDocuments(response.data.items || [])
+          setTotal(response.data.total || 0)
+        }
       } catch (err) {
-        setDocuments([])
-        setTotal(0)
-        setError(
-          err.response?.data?.detail ||
-          'Unable to load dashboard documents.'
-        )
+        if (!cancelled) {
+          setDocuments([])
+          setTotal(0)
+          setError(
+            err.response?.data?.detail ||
+            'Unable to load dashboard documents.'
+          )
+        }
       } finally {
-        setLoading(false)
+        if (!cancelled) {
+          setLoading(false)
+        }
       }
     }
 
     fetchDocuments()
-  }, [enabled])
+
+    return () => {
+      cancelled = true
+    }
+  }, [enabled, refreshKey])
 
   const activeCount = documents.filter(
     (doc) => doc.status === 'REGISTERED'

@@ -1,3 +1,4 @@
+
 from uuid import UUID
 import json
 import sys
@@ -10,6 +11,15 @@ BASE_DIR = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(BASE_DIR / "backend"))
 
 from app.core.config import settings
+
+
+ORGANIZATIONS = {
+    "KEPHRI Demonstration Organization":
+        "529e7e3b-b58d-45be-8115-a60298add5e2",
+
+    "KEPHRI Security Test Organization":
+        "61413c80-2dff-4be0-a6df-8b7ec1c7b767",
+}
 
 
 def main():
@@ -50,57 +60,71 @@ def main():
             f"Owner mismatch. Contract owner: {actual_owner}"
         )
 
-    # Demonstration organization UUID:
-    # 529e7e3b-b58d-45be-8115-a60298add5e2
-    organization_id = UUID(
-        "529e7e3b-b58d-45be-8115-a60298add5e2"
-    ).bytes.rjust(32, b"\x00")
-
     print("Connected to chain:", w3.eth.chain_id)
     print("Contract:", contract_address)
     print("Verified owner:", actual_owner)
-    print("Organization ID:", organization_id.hex())
+    print("Registrar:", registrar)
+    print("Revoker:", revoker)
 
-    print("\nAuthorizing registrar...")
-    tx1 = contract.functions.setRegistrarAuthorization(
-        organization_id, registrar, True
-    ).transact({"from": owner})
+    for organization_name, organization_uuid in ORGANIZATIONS.items():
+        organization_id = UUID(organization_uuid).bytes.rjust(32, b"\x00")
 
-    receipt1 = w3.eth.wait_for_transaction_receipt(tx1)
+        print(f"\n===== {organization_name} =====")
+        print("Organization UUID:", organization_uuid)
 
-    if receipt1.status != 1:
-        raise RuntimeError("Registrar authorization transaction failed.")
+        if not contract.functions.authorizedRegistrars(
+            organization_id, registrar
+        ).call():
+            print("Authorizing registrar...")
 
-    print("Registrar authorization transaction:", tx1.hex())
+            tx1 = contract.functions.setRegistrarAuthorization(
+                organization_id, registrar, True
+            ).transact({"from": owner})
 
-    print("\nAuthorizing revoker...")
-    tx2 = contract.functions.setRevokerAuthorization(
-        organization_id, revoker, True
-    ).transact({"from": owner})
+            receipt1 = w3.eth.wait_for_transaction_receipt(tx1)
 
-    receipt2 = w3.eth.wait_for_transaction_receipt(tx2)
+            if receipt1.status != 1:
+                raise RuntimeError("Registrar authorization failed.")
 
-    if receipt2.status != 1:
-        raise RuntimeError("Revoker authorization transaction failed.")
+            print("Registrar transaction:", tx1.hex())
+        else:
+            print("Registrar already authorized.")
 
-    print("Revoker authorization transaction:", tx2.hex())
+        if not contract.functions.authorizedRevokers(
+            organization_id, revoker
+        ).call():
+            print("Authorizing revoker...")
 
-    registrar_ok = contract.functions.authorizedRegistrars(
-        organization_id, registrar
-    ).call()
+            tx2 = contract.functions.setRevokerAuthorization(
+                organization_id, revoker, True
+            ).transact({"from": owner})
 
-    revoker_ok = contract.functions.authorizedRevokers(
-        organization_id, revoker
-    ).call()
+            receipt2 = w3.eth.wait_for_transaction_receipt(tx2)
 
-    print("\n===== AUTHORIZATION VERIFICATION =====")
-    print("Registrar authorized:", registrar_ok)
-    print("Revoker authorized:", revoker_ok)
+            if receipt2.status != 1:
+                raise RuntimeError("Revoker authorization failed.")
 
-    if not registrar_ok or not revoker_ok:
-        raise RuntimeError("Permission verification failed.")
+            print("Revoker transaction:", tx2.hex())
+        else:
+            print("Revoker already authorized.")
 
-    print("\nOrganization blockchain authorization completed.")
+        registrar_ok = contract.functions.authorizedRegistrars(
+            organization_id, registrar
+        ).call()
+
+        revoker_ok = contract.functions.authorizedRevokers(
+            organization_id, revoker
+        ).call()
+
+        print("Registrar authorized:", registrar_ok)
+        print("Revoker authorized:", revoker_ok)
+
+        if not registrar_ok or not revoker_ok:
+            raise RuntimeError(
+                f"Authorization verification failed for {organization_name}."
+            )
+
+    print("\nAll organization authorizations completed successfully.")
 
 
 if __name__ == "__main__":

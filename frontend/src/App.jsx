@@ -1,4 +1,4 @@
-
+import Verification from './components/Verification'
 import { useEffect, useState } from 'react'
 import {
   ShieldCheck,
@@ -26,6 +26,7 @@ import api from './api/client'
 import useDashboard from './hooks/useDashboard'
 import DocumentDetails from './components/DocumentDetails'
 import Documents from './components/Documents'
+import RegisterDocument from './components/RegisterDocument'
 
 const navigation = [
   { name: 'Dashboard', icon: LayoutDashboard },
@@ -41,6 +42,8 @@ function App() {
   const [activePage, setActivePage] = useState('Dashboard')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [selectedDocumentId, setSelectedDocumentId] = useState(null)
+  const [isRegisteringDocument, setIsRegisteringDocument] = useState(false)
+  const [dashboardRefreshKey, setDashboardRefreshKey] = useState(0)
 
   const {
     documents,
@@ -49,7 +52,10 @@ function App() {
     revokedCount,
     loading: documentsLoading,
     error: documentsError,
-  } = useDashboard(!!user && !checkingSession)
+  } = useDashboard(
+  !!user && !checkingSession,
+  dashboardRefreshKey
+)
 
   useEffect(() => {
     const verifySession = async () => {
@@ -83,7 +89,23 @@ function App() {
   const handleNavigation = (page) => {
     setActivePage(page)
     setSelectedDocumentId(null)
+    setIsRegisteringDocument(false)
     setSidebarOpen(false)
+  }
+
+  const handleStartRegistration = () => {
+    setSelectedDocumentId(null)
+    setIsRegisteringDocument(true)
+    setSidebarOpen(false)
+  }
+
+  const handleCancelRegistration = () => {
+    setIsRegisteringDocument(false)
+    setActivePage('Documents')
+  }
+
+  const handleRegistrationComplete = () => {
+    setDashboardRefreshKey((previous) => previous + 1)
   }
 
   const handleViewDetails = (documentId) => {
@@ -289,13 +311,21 @@ function App() {
           {/* Page Content */}
           <div className="mx-auto max-w-[1600px] p-5 sm:p-8">
 
-            {selectedDocumentId ? (
+                        {selectedDocumentId ? (
               <DocumentDetails
                 documentId={selectedDocumentId}
                 onBack={handleDocumentBack}
               />
+            ) : isRegisteringDocument ? (
+              <RegisterDocument
+                onCancel={handleCancelRegistration}
+                onRegistered={handleRegistrationComplete}
+              />
             ) : activePage === 'Documents' ? (
-              <Documents onViewDetails={handleViewDetails} />
+              <Documents
+                onViewDetails={handleViewDetails}
+                onRegister={handleStartRegistration}
+              />
             ) : activePage === 'Dashboard' ? (
               <>
                 {/* Dashboard Heading */}
@@ -318,7 +348,7 @@ function App() {
                   </div>
 
                   <button
-                    onClick={() => handleNavigation('Documents')}
+                    onClick={handleStartRegistration}
                     className="flex items-center justify-center gap-2 rounded-lg bg-red-600 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-red-950/30 transition hover:bg-red-500"
                   >
                     <Plus size={18} />
@@ -548,6 +578,8 @@ function App() {
                   <p>Advanced Database Management Systems Project · 2026</p>
                 </footer>
               </>
+            ) : activePage === 'Verification' ? (
+                <Verification />
             ) : (
               <div className="rounded-xl border border-white/[0.08] bg-[#10141d] p-10 text-center">
                 <Settings size={32} className="mx-auto mb-4 text-slate-500" />
